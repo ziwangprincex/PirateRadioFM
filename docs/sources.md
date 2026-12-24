@@ -33,8 +33,18 @@ through the same local player pipeline as radio.
 ```
 
 - Episode order: newest = 1, `/next` walks toward older episodes.
-- mpv pause/resume preserves the episode position while the player lives; volume
-  changes do not restart playback. If the player exited, resume restarts the episode.
+- After a feed update, `/next`, `/prev` and `/resume` use the episode's RSS GUID
+  to follow renamed or identically titled episodes. Without a matching GUID,
+  they use the title and saved position in the feed.
+- With mpv, `/now-playing` shows elapsed time and total duration when available,
+  even while paused. If the player has exited, it explains how to restart.
+- mpv saves position about every three seconds and on pause, stop or source
+  change. Use `/podcast-resume` after stopping or restarting. It looks up the
+  last episode in the current feed and requests the saved position. Streams
+  without seeking support may start at the beginning. The final few seconds
+  count as finished, so replaying starts at the beginning.
+- The local library keeps the feed URL and episode identity for up to 50
+  episodes. Treat the library file as private if your feed URL includes a token.
 - ffplay supports playback/stop, but in-place pause requires mpv. A `/volume`
   change under ffplay is saved and applies from the next station/episode.
 - Large feeds are read only up to their first 2MB (the newest episodes); `/next`
@@ -76,6 +86,9 @@ automatically.
   free text.
 - `/now-playing` on the Spotify source queries the API live: real track,
   progress, and device.
+- `/spotify-device` keeps playback paused if it was paused. An exact device
+  name takes priority. For ambiguous partial names, use the device ID shown
+  by `/spotify-devices`.
 - **No-active-device self-heal** (macOS only): a 404 on play triggers
   `open -a Spotify`, waits for the client to register as a Connect device
   (up to ~12s), transfers playback, and retries once. Elsewhere you get a hint

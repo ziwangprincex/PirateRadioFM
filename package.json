@@ -1,6 +1,6 @@
 {
   "name": "pirate-radio",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Radio, podcasts, Spotify, and Apple Music for CLI coding agents.",
   "type": "module",
   "engines": {

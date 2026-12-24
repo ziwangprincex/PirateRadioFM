@@ -165,6 +165,30 @@ test("podcast: stepping follows the current episode when the feed gains new ones
   assert.strictEqual(locateEpisode(eps("A", "B"), null, 0), 0);
 });
 
+test("podcast: a GUID follows renamed episodes and distinguishes identical titles", () => {
+  const { episodes } = parseFeed(`<rss><channel>
+    <item><title>Daily</title><guid>new</guid><enclosure url="https://cdn.example.com/new.mp3"/></item>
+    <item><title>Daily</title><guid isPermaLink="false"><![CDATA[ep-1]]></guid>
+      <enclosure url="https://cdn.example.com/1.mp3"/></item>
+    <item><title>Updated</title><guid>ep-2</guid><enclosure url="https://cdn.example.com/2.mp3"/></item>
+  </channel></rss>`);
+  assert.strictEqual(locateEpisode(episodes, "Daily", 0, "ep-1"), 1);
+  assert.strictEqual(locateEpisode(episodes, "Original", 1, "ep-2"), 2);
+  assert.strictEqual(locateEpisode(episodes, "Daily", 0, null), 0);
+});
+
+test("podcast: skip artwork, documents and invalid enclosures when selecting audio", () => {
+  const { episodes } = parseFeed(`<rss><channel>
+    <item><title>Notes</title><enclosure type="application/pdf" url="https://cdn.example.com/notes.pdf"/></item>
+    <item><title>Broken</title><enclosure url=" "/></item>
+    <item><title>Episode</title>
+      <enclosure url="https://cdn.example.com/art.jpg" type="image/jpeg"/>
+      <enclosure type='audio/mpeg' url='https://cdn.example.com/ep.mp3'/>
+    </item>
+  </channel></rss>`);
+  assert.deepStrictEqual(episodes, [{ title: "Episode", url: "https://cdn.example.com/ep.mp3" }]);
+});
+
 test("spotify: authorization code is accepted bare or inside the pasted redirect URL", () => {
   assert.strictEqual(authorizationCode("AQBx-y_z"), "AQBx-y_z");
   assert.strictEqual(authorizationCode("http://127.0.0.1:8888/callback?code=AQBx-y_z&state=1"), "AQBx-y_z");

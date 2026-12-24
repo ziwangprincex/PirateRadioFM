@@ -1,19 +1,36 @@
 import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);
+var __defProp = Object.defineProperty;
+var __export = (target, all2) => {
+  for (var name in all2)
+    __defProp(target, name, { get: all2[name], enumerable: true });
+};
 
 // src/selfcheck.ts
 import { test } from "node:test";
 import assert from "node:assert";
-import { readdirSync as readdirSync2, readFileSync as readFileSync8 } from "node:fs";
-import { dirname as dirname4, join as join9 } from "node:path";
+import { readdirSync as readdirSync2, readFileSync as readFileSync9 } from "node:fs";
+import { dirname as dirname4, join as join10 } from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
+
+// src/sources/radio.ts
+var radio_exports = {};
+__export(radio_exports, {
+  genres: () => genres2,
+  list: () => list,
+  next: () => next2,
+  playFavorite: () => playFavorite,
+  playGenre: () => playGenre,
+  prev: () => prev2,
+  selectStation: () => selectStation
+});
 
 // src/player.ts
 import { spawn, execFileSync as execFileSync2 } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { basename, dirname as dirname2, join as join4 } from "node:path";
+import { basename, dirname as dirname2, join as join5 } from "node:path";
 import { mkdtempSync, rmSync as rmSync2, rmdirSync as rmdirSync2 } from "node:fs";
 import { tmpdir } from "node:os";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 
 // src/session.ts
 import { homedir } from "node:os";
@@ -660,6 +677,125 @@ async function mpvCommand(path, command, timeoutMs = 1500, signal = operationSig
   });
 }
 
+// src/library.ts
+import { readFileSync as readFileSync5, renameSync as renameSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { join as join4 } from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
+function load(path) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync5(path, "utf8"));
+  } catch (e) {
+    if (e.code === "ENOENT") return { favorites: [], history: [], podcasts: [] };
+    throw new Error("Could not read library.json. Check the file before editing your library.");
+  }
+  if (!Array.isArray(data?.favorites) || !Array.isArray(data.history) || !Array.isArray(data.podcasts))
+    throw new Error("Invalid library.json. Check the file before editing your library.");
+  return data;
+}
+function library(fn) {
+  const dir2 = dataDir();
+  return withCrossProcessLock(join4(dir2, "library.lock"), () => {
+    const file = join4(dir2, "library.json");
+    const data = load(file);
+    const before = JSON.stringify(data);
+    const result = fn(data);
+    const after = JSON.stringify(data);
+    if (before !== after) {
+      const tmp = file + "." + randomUUID3() + ".tmp";
+      writeFileSync4(tmp, after, { mode: 384 });
+      renameSync4(tmp, file);
+    }
+    return result;
+  });
+}
+function addFavorite(genre, name) {
+  return library(({ favorites }) => {
+    const index = favorites.findIndex((f) => f.genre === genre && f.name === name);
+    if (index !== -1) return `Already saved as #${index + 1}: ${name}.`;
+    favorites.push({ genre, name });
+    return `Saved #${favorites.length}: ${name} (${genre}).`;
+  });
+}
+function favoritesList() {
+  return library(({ favorites }) => favorites.map((f, i) => `${i + 1}. ${f.name} (${f.genre})`).join("\n") || "No favorite stations yet. Play a station and use /favorite.");
+}
+function favoriteAt(number, remove = false) {
+  return library(({ favorites }) => {
+    const n = typeof number === "string" && /^\d+$/.test(number.trim()) ? Number(number) : number;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > favorites.length)
+      throw new Error("Choose a station number from /favorites.");
+    return remove ? favorites.splice(n - 1, 1)[0] : favorites[n - 1];
+  });
+}
+function recordPlay(label) {
+  try {
+    library(({ history }) => {
+      history.unshift({ at: (/* @__PURE__ */ new Date()).toISOString(), label: label.replace(/https?:\/\/\S+/gi, "(URL)").replace(/\s+/g, " ").slice(0, 500) });
+      history.splice(20);
+    });
+  } catch {
+    process.stderr.write("radiohead: could not save playback history\n");
+  }
+}
+function historyList() {
+  return library(({ history }) => history.map((h) => `${new Date(h.at).toLocaleString()}  ${h.label}`).join("\n") || "No playback history yet.");
+}
+function clearHistory() {
+  return library(({ history }) => {
+    history.length = 0;
+    return "Playback history cleared.";
+  });
+}
+function lastPodcast() {
+  return library(({ podcasts }) => {
+    if (!podcasts.length) throw new Error("No saved podcast. Use /podcast first.");
+    return podcasts[0];
+  });
+}
+function savedPosition(key) {
+  try {
+    const seconds = library(({ podcasts }) => podcasts.find((p) => p.key === key)?.seconds);
+    return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  } catch {
+    return 0;
+  }
+}
+function beginPodcast(episode, run, seconds) {
+  try {
+    library((data) => {
+      const others = data.podcasts.filter((p) => p.key !== episode.key);
+      data.podcasts = [{ ...episode, run, seconds }, ...others.slice(0, 49)];
+    });
+  } catch {
+    process.stderr.write("radiohead: could not save podcast bookmark\n");
+  }
+}
+async function readProgress(ipc) {
+  const read = (key) => mpvCommand(ipc, ["get_property", key], 500).catch(() => null);
+  const [position, duration] = await Promise.all([read("time-pos"), read("duration")]);
+  if (typeof position !== "number" || !Number.isFinite(position) || position < 0) return null;
+  return { position, duration: typeof duration === "number" && Number.isFinite(duration) && duration > 0 ? duration : void 0 };
+}
+async function checkpoint(player, final = false) {
+  const { ipc, podcastRun } = player;
+  if (!ipc || !podcastRun) return;
+  const sample = await readProgress(ipc);
+  try {
+    library(({ podcasts }) => {
+      const entry = podcasts.find((p) => p.run === podcastRun);
+      if (!entry) return;
+      if (sample) {
+        const { position, duration } = sample;
+        const finished = duration && duration - position <= Math.min(5, duration * 0.1);
+        entry.seconds = finished ? 0 : Math.floor(position);
+      }
+      if (final) entry.run = null;
+    });
+  } catch {
+  }
+}
+
 // src/player.ts
 var detected;
 function detect() {
@@ -689,6 +825,7 @@ async function stop(id = sessionId()) {
   const { players, watchdogs } = drainAll(id);
   await Promise.all([
     ...players.map(async (p) => {
+      if (p.podcastRun) await checkpoint(p, true);
       await killSameProcessAsync(p.pid, p.token);
       removeIpc(p.ipc);
     }),
@@ -698,8 +835,8 @@ async function stop(id = sessionId()) {
 }
 var here = dirname2(fileURLToPath(import.meta.url));
 function ipcPath() {
-  if (process.platform === "win32") return `\\\\.\\pipe\\pirate-radio-${randomUUID3()}`;
-  return join4(mkdtempSync(join4(tmpdir(), "pr-")), "mpv.sock");
+  if (process.platform === "win32") return `\\\\.\\pipe\\pirate-radio-${randomUUID4()}`;
+  return join5(mkdtempSync(join5(tmpdir(), "pr-")), "mpv.sock");
 }
 function removeIpc(ipc) {
   if (!ipc || process.platform === "win32") return;
@@ -714,14 +851,39 @@ function removeIpc(ipc) {
     }
   }
 }
-async function play(url, volume) {
+async function play(url, volume, options = {}) {
   checkCancelled();
   const player = detect();
   if (!player) throw new Error(installHint());
   await stop();
+  checkCancelled();
+  const podcastRun = player === "mpv" && options.episode ? randomUUID4() : void 0;
+  const start = options.episode ? savedPosition(options.episode.key) : 0;
   const marker = playerMarker();
   const ipc = player === "mpv" ? ipcPath() : void 0;
-  const args = player === "mpv" ? ["--no-config", "--no-video", "--really-quiet", `--title=${marker}`, `--input-ipc-server=${ipc}`, `--volume=${volume}`, "--", url] : ["-nodisp", "-autoexit", "-loglevel", "quiet", "-window_title", marker, "-volume", String(volume), "-i", url];
+  const args = player === "mpv" ? [
+    "--no-config",
+    "--no-video",
+    "--really-quiet",
+    `--title=${marker}`,
+    `--input-ipc-server=${ipc}`,
+    `--volume=${volume}`,
+    ...start ? [`--start=${start}`] : [],
+    "--",
+    url
+  ] : [
+    "-nodisp",
+    "-autoexit",
+    "-loglevel",
+    "quiet",
+    "-window_title",
+    marker,
+    "-volume",
+    String(volume),
+    ...start ? ["-ss", String(start)] : [],
+    "-i",
+    url
+  ];
   const child = spawn(player, args, { stdio: "ignore", detached: true, windowsHide: true });
   const pid = child.pid;
   let error;
@@ -739,7 +901,7 @@ async function play(url, volume) {
       host = new URL(url).host;
     } catch {
     }
-    addPlayer(pid, host, { ipc, player, url });
+    addPlayer(pid, host, { ipc, player, url, podcastRun });
     child.on("exit", () => {
       try {
         removePlayer(pid);
@@ -760,8 +922,10 @@ async function play(url, volume) {
         }
       }
     }
-    spawnWatchdog(pid);
+    spawnWatchdog(pid, options, !!podcastRun);
+    if (options.episode) beginPodcast(options.episode, podcastRun ?? null, start);
     child.unref();
+    return start;
   } catch (e) {
     if (pid) {
       await killPidAsync(pid);
@@ -778,8 +942,22 @@ async function setPaused(paused) {
   for (const p of players) {
     if (!sameProcess(p.pid, p.token)) throw new Error("Player exited");
     if (p.ipc) await mpvCommand(p.ipc, ["set_property", "pause", paused]);
+    if (paused && p.podcastRun) await checkpoint(p);
   }
   return true;
+}
+function elapsed(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${hours ? hours + ":" + pad(minutes) : minutes}:${pad(Math.floor(seconds % 60))}`;
+}
+async function podcastProgress() {
+  const ipc = livePlayers()[0]?.ipc;
+  if (!ipc) return null;
+  const sample = await readProgress(ipc);
+  if (!sample) return null;
+  return elapsed(sample.position) + (sample.duration ? "/" + elapsed(sample.duration) : "");
 }
 async function streamTitle(stationName) {
   const p = livePlayers()[0];
@@ -860,19 +1038,21 @@ async function setVolume(volume) {
   }
   return true;
 }
-function spawnWatchdog(playerPid) {
+function spawnWatchdog(playerPid, options, trackProgress) {
   const anchor = readAnchor();
+  const alternatives = options.alternatives ?? 0;
   if (anchor && anchorAlive(anchor)) {
-    spawnWatchdogProc("file", anchor.pid, anchor.token, playerPid);
+    spawnWatchdogProc("file", anchor.pid, anchor.token, playerPid, alternatives);
     return;
   }
-  const host = hostProcess();
-  if (host) spawnWatchdogProc("pid", host.pid, host.token, playerPid);
+  const host = options.host ?? hostProcess();
+  if (host) spawnWatchdogProc("pid", host.pid, host.token, playerPid, alternatives);
+  else if (trackProgress || alternatives) spawnWatchdogProc("standalone", playerPid, null, playerPid, alternatives);
 }
-function spawnWatchdogProc(kind, anchorPid, token, playerPid) {
+function spawnWatchdogProc(kind, anchorPid, token, playerPid, alternatives) {
   const wd = spawn(
     process.execPath,
-    [join4(here, "watchdog.js"), String(anchorPid), token ?? "", String(playerPid), kind, sessionId(), procStartToken(playerPid) ?? ""],
+    [join5(here, "watchdog.js"), String(anchorPid), token ?? "", String(playerPid), kind, sessionId(), procStartToken(playerPid) ?? "", String(alternatives)],
     { stdio: "ignore", detached: true, windowsHide: true, env: sessionEnvironment() }
   );
   wd.on("error", () => {
@@ -896,18 +1076,18 @@ function spawnWatchdogProc(kind, anchorPid, token, playerPid) {
 }
 
 // src/sources/spotify.ts
-import { readFileSync as readFileSync6, writeFileSync as writeFileSync5, mkdirSync as mkdirSync5, existsSync as existsSync4, renameSync as renameSync5 } from "node:fs";
+import { readFileSync as readFileSync7, writeFileSync as writeFileSync6, mkdirSync as mkdirSync5, existsSync as existsSync4, renameSync as renameSync6 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join7 } from "node:path";
 import { createHash as createHash2, randomBytes } from "node:crypto";
 
 // src/state.ts
-import { readFileSync as readFileSync5, writeFileSync as writeFileSync4, renameSync as renameSync4, mkdirSync as mkdirSync4, existsSync as existsSync3 } from "node:fs";
-import { join as join5 } from "node:path";
+import { readFileSync as readFileSync6, writeFileSync as writeFileSync5, renameSync as renameSync5, mkdirSync as mkdirSync4, existsSync as existsSync3 } from "node:fs";
+import { join as join6 } from "node:path";
 import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 var stateDir = dataDir();
-var stateFilePath = join5(stateDir, "state.json");
-var stateLockPath = join5(stateDir, "state.lock");
+var stateFilePath = join6(stateDir, "state.json");
+var stateLockPath = join6(stateDir, "state.lock");
 var defaults = {
   revision: 0,
   state: "stopped",
@@ -920,7 +1100,8 @@ var defaults = {
   spotifyVerifier: null,
   podcastFeed: null,
   podcastName: null,
-  episodeIndex: 0
+  episodeIndex: 0,
+  episodeGuid: null
 };
 var transactions = new AsyncLocalStorage2();
 var fallback = { ...defaults };
@@ -946,18 +1127,19 @@ async function playbackEffect(fn) {
   checkCancelled();
   const tx = transactions.getStore();
   if (tx?.release) return await fn();
-  const releaseSession = await acquireAsyncCrossProcessLock(join5(stateDir, "session.lock"), operationSignal());
+  const releaseSession = await acquireAsyncCrossProcessLock(join6(stateDir, "session.lock"), operationSignal());
   let releasePlayback;
   const release2 = () => {
     releasePlayback?.();
     releaseSession();
   };
   try {
-    releasePlayback = await acquireAsyncCrossProcessLock(join5(stateDir, "playback.lock"), operationSignal());
+    releasePlayback = await acquireAsyncCrossProcessLock(join6(stateDir, "playback.lock"), operationSignal());
   } catch (e) {
     releaseSession();
     throw e;
   }
+  let handedOff = false;
   try {
     checkCancelled();
     if (tx) withCrossProcessLock(stateLockPath, () => {
@@ -971,11 +1153,18 @@ async function playbackEffect(fn) {
       tx.base = current;
       tx.draft = draft;
       tx.release = release2;
+      handedOff = true;
     });
     return await fn();
   } finally {
-    if (!tx?.release) release2();
+    if (!handedOff) release2();
   }
+}
+function releaseForMediaResolution() {
+  const tx = transactions.getStore();
+  if (!tx?.release) return;
+  tx.release();
+  tx.release = void 0;
 }
 var fieldType = {
   revision: "number",
@@ -989,7 +1178,8 @@ var fieldType = {
   spotifyVerifier: "string",
   podcastFeed: "string",
   podcastName: "string",
-  episodeIndex: "number"
+  episodeIndex: "number",
+  episodeGuid: "string"
 };
 function loadStateUnlocked() {
   if (!existsSync3(stateFilePath)) {
@@ -998,7 +1188,7 @@ function loadStateUnlocked() {
   }
   let raw = {};
   try {
-    raw = JSON.parse(readFileSync5(stateFilePath, "utf8"));
+    raw = JSON.parse(readFileSync6(stateFilePath, "utf8"));
   } catch {
     process.stderr.write("radiohead: state.json unreadable, resetting to defaults\n");
     Object.assign(now, defaults);
@@ -1011,14 +1201,20 @@ function loadStateUnlocked() {
     else target[key] = defaults[key];
   }
   if (!Number.isSafeInteger(now.revision) || now.revision < 0) now.revision = 0;
+  if (!Number.isSafeInteger(now.episodeIndex) || now.episodeIndex < 0) now.episodeIndex = 0;
+  if (!Number.isSafeInteger(now.stationIndex)) now.stationIndex = 0;
+  if (!Number.isFinite(now.volume)) now.volume = defaults.volume;
+  now.volume = Math.max(0, Math.min(100, Math.round(now.volume)));
 }
-function describe(song = null) {
+function describe(song = null, progress = null) {
   if (now.state === "stopped" || !now.source) return "Stopped.";
   const localSource = now.source === "radio" || now.source === "podcast" || now.source === "hoer";
-  if (localSource && now.state === "playing" && livePlayerCountUnlocked() === 0) {
+  if (localSource && livePlayerCountUnlocked() === 0) {
+    if (now.source === "podcast") return "Stopped (player exited). Use /resume to continue from the last saved position, or the beginning if none was saved.";
+    if (now.state === "paused") return "Stopped (player exited). Use /resume to reconnect.";
     return "Stopped (player exited unexpectedly).";
   }
-  const what = now.source === "radio" ? `${now.genre} radio \u2014 ${now.stationName}${song ? ` \u2014 \u266A ${song}` : ""}` : now.source === "podcast" ? `Podcast ${now.podcastName ?? "(unknown)"} \u2014 ${now.title ?? "(unknown)"}` : now.source === "hoer" ? `H\xD6R Berlin \u2014 ${now.title ?? "(unknown)"}` : now.source === "applemusic" ? `Apple Music \u2014 ${now.title ?? "(unknown)"}` : `Spotify \u2014 ${now.title ?? "(unknown)"}`;
+  const what = now.source === "radio" ? `${now.genre} radio \u2014 ${now.stationName}${song ? ` \u2014 \u266A ${song}` : ""}` : now.source === "podcast" ? `Podcast ${now.podcastName ?? "(unknown)"} \u2014 ${now.title ?? "(unknown)"}${progress ? ` (${progress})` : ""}` : now.source === "hoer" ? `H\xD6R Berlin \u2014 ${now.title ?? "(unknown)"}` : now.source === "applemusic" ? `Apple Music \u2014 ${now.title ?? "(unknown)"}` : `Spotify \u2014 ${now.title ?? "(unknown)"}`;
   return `${now.state === "paused" ? "Paused" : "Playing"}: ${what} (vol ${now.volume})`;
 }
 
@@ -1027,8 +1223,8 @@ var API = "https://api.spotify.com/v1";
 var AUTH = "https://accounts.spotify.com";
 var REDIRECT = "http://127.0.0.1:8888/callback";
 var SCOPES = "user-read-playback-state user-modify-playback-state playlist-read-private";
-var cfgDir = join6(homedir2(), ".pirate-radio");
-var tokenPath = join6(cfgDir, "spotify.json");
+var cfgDir = join7(homedir2(), ".pirate-radio");
+var tokenPath = join7(cfgDir, "spotify.json");
 function clientId() {
   const id = process.env.SPOTIFY_CLIENT_ID;
   if (!id) throw new Error("Set SPOTIFY_CLIENT_ID (from your Spotify developer app) to use Spotify.");
@@ -1040,7 +1236,7 @@ function b64url(buf) {
 function loadTokens() {
   if (!existsSync4(tokenPath)) return null;
   try {
-    return JSON.parse(readFileSync6(tokenPath, "utf8"));
+    return JSON.parse(readFileSync7(tokenPath, "utf8"));
   } catch {
     return null;
   }
@@ -1048,8 +1244,8 @@ function loadTokens() {
 function saveTokens(t) {
   mkdirSync5(cfgDir, { recursive: true });
   const tmp = `${tokenPath}.${process.pid}.tmp`;
-  writeFileSync5(tmp, JSON.stringify(t, null, 2), { mode: 384 });
-  renameSync5(tmp, tokenPath);
+  writeFileSync6(tmp, JSON.stringify(t, null, 2), { mode: 384 });
+  renameSync6(tmp, tokenPath);
 }
 function loginUrl() {
   const v = b64url(randomBytes(48));
@@ -1108,7 +1304,7 @@ async function accessToken() {
   const cached = loadTokens();
   if (!cached) throw new Error("Not logged in to Spotify. Run spotify_login.");
   if (Date.now() < cached.expires_at - 3e4) return cached.access_token;
-  return withAsyncCrossProcessLock(join6(cfgDir, "spotify.lock"), async () => {
+  return withAsyncCrossProcessLock(join7(cfgDir, "spotify.lock"), async () => {
     const t = loadTokens();
     if (!t) throw new Error("Not logged in to Spotify. Run spotify_login.");
     if (Date.now() < t.expires_at - 3e4) return t.access_token;
@@ -1161,7 +1357,7 @@ function statusError(status, message) {
 async function listPlaylists() {
   const r = await api("/me/playlists?limit=20");
   const j = await r.json();
-  const items = (j.items ?? []).map((p) => `\u2022 ${p.name}  [${p.uri}]`);
+  const items = (j.items ?? []).filter((p) => p?.uri).map((p) => `\u2022 ${p.name}  [${p.uri}]`);
   return items.length ? items.join("\n") : "No playlists found.";
 }
 var SEARCH_TYPES = ["track", "album", "artist", "playlist", "show", "episode"];
@@ -1197,35 +1393,43 @@ async function searchBest(query) {
 async function deviceList() {
   const r = await api("/me/player/devices");
   const j = await r.json();
-  return (j.devices ?? []).filter((d) => typeof d.id === "string");
+  return (j.devices ?? []).filter((d) => typeof d?.id === "string" && d.id !== "" && typeof d.name === "string");
 }
 async function devices() {
   const ds = await deviceList();
   if (ds.length === 0)
     return "No Spotify devices online. Open Spotify on your computer/phone, then retry.";
-  return ds.map((d) => `${d.is_active ? "> " : "\u2022 "}${d.name} (${d.type})  [${d.id}]`).join("\n");
+  return ds.map((d) => `${d.is_active ? "> " : "\u2022 "}${d.name} (${d.type ?? "unknown"})  [${d.id}]`).join("\n");
 }
 async function transfer(nameOrId) {
   const ds = await deviceList();
-  const q = nameOrId.trim().toLowerCase();
-  const hit = ds.find((d) => d.id === nameOrId) ?? ds.find((d) => d.name.toLowerCase().includes(q));
+  const input = nameOrId.trim();
+  const q = input.toLowerCase();
+  const byId = ds.find((d) => d.id === input);
+  const exact = ds.filter((d) => d.name.toLowerCase() === q);
+  const matches = exact.length ? exact : ds.filter((d) => d.name.toLowerCase().includes(q));
+  if (!byId && matches.length > 1) {
+    const choices = matches.map((d) => `${d.name} [${d.id}]`).join(", ");
+    throw new Error(`"${input}" matches multiple devices. Use a device ID: ${choices}.`);
+  }
+  const hit = byId ?? matches[0];
   if (!hit) {
     const names = ds.map((d) => d.name).join(", ") || "(none online)";
     throw new Error(`No device matching "${nameOrId}". Online: ${names}`);
   }
-  await api("/me/player", {
+  await playbackEffect(() => api("/me/player", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ device_ids: [hit.id], play: true })
-  });
+    body: JSON.stringify({ device_ids: [hit.id] })
+  }));
   return `Playback moved to ${hit.name}.`;
 }
 async function nowPlayingLine() {
   const r = await api("/me/player");
-  if (r.status === 204) return "Spotify: nothing playing.";
+  if (r.status === 204) return "nothing playing.";
   const j = await r.json();
   const item = j.item;
-  if (!item) return "Spotify: nothing playing.";
+  if (!item) return "nothing playing.";
   const who = (item.artists ?? []).map((a) => a.name).join(", ") || item.show?.name || "";
   const t = (ms) => `${Math.floor(ms / 6e4)}:${String(Math.floor(ms % 6e4 / 1e3)).padStart(2, "0")}`;
   const pos = Number.isFinite(j.progress_ms) && Number.isFinite(item.duration_ms) ? ` (${t(j.progress_ms)}/${t(item.duration_ms)})` : "";
@@ -1238,13 +1442,13 @@ function urlToUri(s) {
 function playBody(uri) {
   return /^spotify:(track|episode):/.test(uri) ? JSON.stringify({ uris: [uri] }) : JSON.stringify({ context_uri: uri });
 }
-async function playContext(uriOrName) {
+async function playContext(uriOrName, pauseAppleMusic) {
   let uri = urlToUri(uriOrName.trim());
   let displayName = uriOrName;
   if (!uri.startsWith("spotify:")) {
     const r = await api("/me/playlists?limit=50");
     const j = await r.json();
-    const hit = (j.items ?? []).find((p) => p.name?.toLowerCase() === uriOrName.toLowerCase());
+    const hit = (j.items ?? []).find((p) => p?.name?.toLowerCase() === uri.toLowerCase());
     if (hit?.uri) {
       uri = hit.uri;
       displayName = hit.name ?? uriOrName;
@@ -1258,10 +1462,12 @@ async function playContext(uriOrName) {
   await playbackEffect(async () => {
     await playWithRecovery(playBody(uri));
     await stop();
+    if (now.source === "applemusic") pauseAppleMusic();
   });
   now.state = "playing";
   now.source = "spotify";
   now.title = displayName;
+  recordPlay(`Spotify \xB7 ${displayName}`);
   return `Playing ${displayName} on your Spotify device.`;
 }
 async function playWithRecovery(body) {
@@ -1290,7 +1496,7 @@ async function launchAndWaitForDevice() {
     await wait(2e3);
     try {
       const ds = await deviceList();
-      const d = ds.find((x) => x.type.toLowerCase() === "computer") ?? ds[0];
+      const d = ds.find((x) => x.type?.toLowerCase() === "computer") ?? ds[0];
       if (d) return d.id;
     } catch {
       checkCancelled();
@@ -1316,6 +1522,19 @@ async function setVolume2(percent) {
 }
 
 // src/sources/applemusic.ts
+var applemusic_exports = {};
+__export(applemusic_exports, {
+  escapeAS: () => escapeAS,
+  next: () => next,
+  nowPlayingLine: () => nowPlayingLine2,
+  pause: () => pause2,
+  pauseIfRunning: () => pauseIfRunning,
+  play: () => play2,
+  prev: () => prev,
+  resume: () => resume2,
+  setVolume: () => setVolume3,
+  stop: () => stop2
+});
 import { execFileSync as execFileSync3 } from "node:child_process";
 function assertMac() {
   if (process.platform !== "darwin")
@@ -1369,6 +1588,7 @@ async function play2(target) {
     now.state = "playing";
     now.source = "applemusic";
     now.title = title;
+    recordPlay(`Apple Music \xB7 ${title}`);
     return `> Apple Music (${played}): ${title}`;
   });
 }
@@ -1417,14 +1637,14 @@ function nowPlayingLine2() {
 }
 
 // src/stations.ts
-import { readFileSync as readFileSync7 } from "node:fs";
+import { readFileSync as readFileSync8 } from "node:fs";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { dirname as dirname3, join as join7 } from "node:path";
+import { dirname as dirname3, join as join8 } from "node:path";
 var here2 = dirname3(fileURLToPath2(import.meta.url));
 var emptyCatalog = { version: 2, aliases: {}, genres: {} };
 var catalog = emptyCatalog;
 try {
-  const raw = JSON.parse(readFileSync7(join7(here2, "..", "data", "stations.json"), "utf8"));
+  const raw = JSON.parse(readFileSync8(join8(here2, "..", "data", "stations.json"), "utf8"));
   catalog = validateCatalog(raw);
 } catch (e) {
   process.stderr.write(`radiohead: failed to load stations.json \u2014 ${e.message}
@@ -1494,8 +1714,8 @@ function acceptedGenres() {
 }
 function resolveGenre(input) {
   const id = input.trim().toLowerCase();
-  if (catalog.genres[id]) return id;
-  return catalog.aliases[id] ?? null;
+  if (Object.hasOwn(catalog.genres, id)) return id;
+  return Object.hasOwn(catalog.aliases, id) ? catalog.aliases[id] : null;
 }
 function genreInfo(id) {
   const resolved = resolveGenre(id);
@@ -1526,13 +1746,38 @@ function list() {
     return `${g} \u2014 ${info.label} (${stations[g].length} station${stations[g].length > 1 ? "s" : ""})`;
   }).join(", ");
 }
-async function playGenre(genre, index = 0) {
+async function selectStation(list2, start, direction, count = list2.length) {
+  const failures = [];
+  const limit = Math.min(list2.length, count);
+  for (let offset = 0; offset < limit; offset++) {
+    const index = ((Math.trunc(start) + direction * offset) % list2.length + list2.length) % list2.length;
+    const station = list2[index];
+    try {
+      const response = await request(
+        station.url,
+        { headers: { "User-Agent": "PirateRadioFM" } },
+        { probe: true, retries: 0, timeoutMs: 4e3 }
+      );
+      if (!response.ok || response.status === 204) throw new Error(`HTTP ${response.status}`);
+      const type = response.headers.get("content-type") ?? "";
+      if (/^(text\/html|application\/(?:json|xml)|image\/)/i.test(type)) throw new Error("not an audio stream");
+      return { index, station, remaining: direction * (limit - offset - 1), skipped: offset };
+    } catch (e) {
+      checkCancelled();
+      failures.push(`${station.name} (${e.message})`);
+    }
+  }
+  throw new Error(`No reachable station. ${failures.join(", ")}. Try another genre or /doctor.`);
+}
+async function playGenre(genre, index = 0, direction = 1, recovery) {
   const g = resolveGenre(genre);
   if (!g) throw new Error(`Unknown genre "${genre}". Available: ${acceptedGenres().join(", ")}`);
-  const len = stations[g].length;
-  const i = (Math.trunc(index) % len + len) % len;
-  const st = stations[g][i];
+  if (!playerAvailable()) throw new Error(installHint());
+  const revision = now.revision;
+  releaseForMediaResolution();
+  const choice = await selectStation(stations[g], index, direction, recovery?.remaining);
   await playbackEffect(async () => {
+    if (recovery && (now.revision !== revision || now.state !== "playing" || now.source !== "radio" || now.genre !== g || !recovery.stillOwned())) throw new Error("Station recovery superseded.");
     if (now.source === "spotify") {
       try {
         await pause();
@@ -1540,14 +1785,21 @@ async function playGenre(genre, index = 0) {
       }
     }
     if (now.source === "applemusic") pauseIfRunning();
-    await play(st.url, now.volume);
+    await play(choice.station.url, now.volume, { alternatives: choice.remaining, host: recovery?.host });
   });
   now.state = "playing";
   now.source = "radio";
   now.genre = g;
-  now.stationName = st.name;
-  now.stationIndex = i;
-  return st;
+  now.stationName = choice.station.name;
+  now.stationIndex = choice.index;
+  recordPlay(`Radio \xB7 ${g} \u2014 ${choice.station.name}`);
+  return choice.station;
+}
+function playFavorite(number) {
+  const { genre, name } = favoriteAt(number);
+  const index = stations[genre]?.findIndex((s) => s.name === name) ?? -1;
+  if (index < 0) throw new Error(`"${name}" is no longer in the station catalog.`);
+  return playGenre(genre, index);
 }
 async function next2() {
   if (now.source !== "radio" || !now.genre)
@@ -1557,10 +1809,7 @@ async function next2() {
 async function prev2() {
   if (now.source !== "radio" || !now.genre)
     throw new Error("No radio station is playing.");
-  const genre = resolveGenre(now.genre);
-  if (!genre) throw new Error(`Unknown saved genre "${now.genre}".`);
-  const len = stations[genre].length;
-  return playGenre(genre, (now.stationIndex - 1 + len) % len);
+  return playGenre(now.genre, now.stationIndex - 1, -1);
 }
 
 // src/argparse.ts
@@ -1594,6 +1843,18 @@ function parseArgs(rest, schema) {
 }
 
 // src/sources/podcast.ts
+var podcast_exports = {};
+__export(podcast_exports, {
+  embeddedDirectUrl: () => embeddedDirectUrl,
+  locateEpisode: () => locateEpisode,
+  next: () => next3,
+  parseFeed: () => parseFeed,
+  playQuery: () => playQuery,
+  prev: () => prev3,
+  resume: () => resume3,
+  resumeLast: () => resumeLast
+});
+import { createHash as createHash3 } from "node:crypto";
 var MAX_EPISODES = 50;
 var NAMED_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\xA0" };
 function decodeEntities(s) {
@@ -1610,14 +1871,26 @@ function textOf(block, tag) {
   const raw = (m[1] ?? m[2] ?? "").trim();
   return raw ? decodeEntities(raw) : null;
 }
+function enclosureUrl(item) {
+  let fallback2 = null;
+  for (const [tag] of item.matchAll(/<enclosure\s[^>]*>/gi)) {
+    const raw = tag.match(/\surl\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const url = decodeEntities(raw?.[1] ?? raw?.[2] ?? "").trim();
+    if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) continue;
+    const type = tag.match(/\stype\s*=\s*["']([^"']*)["']/i)?.[1].trim() ?? "";
+    if (/^audio\//i.test(type)) return url;
+    if (!/^(?:image\/|text\/|application\/pdf\b)/i.test(type)) fallback2 ??= url;
+  }
+  return fallback2;
+}
 function parseFeed(xml) {
   const episodes = [];
   const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const item of items) {
-    const enc = item.match(/<enclosure\b[^>]*\burl\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
-    const url = enc?.[1] ?? enc?.[2];
+    const url = enclosureUrl(item);
     if (!url) continue;
-    episodes.push({ title: textOf(item, "title") ?? "(untitled episode)", url: decodeEntities(url) });
+    const guid = textOf(item, "guid");
+    episodes.push({ title: textOf(item, "title") ?? "(untitled episode)", url, ...guid && { guid } });
     if (episodes.length >= MAX_EPISODES) break;
   }
   const head = items.length ? xml.slice(0, xml.search(/<item[\s>]/i)) : xml;
@@ -1680,13 +1953,18 @@ async function resolveFeed(target) {
   if (!hit) throw new Error(`No podcast found for "${target}". Try a different name or paste an RSS URL.`);
   return { feedUrl: hit.feedUrl, name: hit.collectionName ?? null };
 }
+function episodeKey(feed, ep) {
+  return createHash3("sha256").update(JSON.stringify([feed, ep.guid ?? ep.url])).digest("hex");
+}
 async function playEpisode(feedUrl, name, choose) {
   const { channel, episodes } = parseFeed(await fetchText(feedUrl, true));
   if (episodes.length === 0) throw new Error("The feed has no playable episodes (no audio enclosures).");
   const i = choose(episodes);
   const ep = episodes[i];
+  const displayName = name ?? channel ?? "Untitled podcast";
+  const episode = { feed: feedUrl, name: displayName, title: ep.title, guid: ep.guid ?? null, key: episodeKey(feedUrl, ep) };
   const direct = await resolveDirect(ep.url);
-  await playbackEffect(async () => {
+  const start = await playbackEffect(async () => {
     if (now.source === "spotify") {
       try {
         await pause();
@@ -1694,17 +1972,18 @@ async function playEpisode(feedUrl, name, choose) {
       }
     }
     if (now.source === "applemusic") pauseIfRunning();
-    await play(direct, now.volume);
+    return play(direct, now.volume, { episode });
   });
-  const displayName = name ?? channel ?? feedUrl;
   now.state = "playing";
   now.source = "podcast";
   now.podcastFeed = feedUrl;
   now.podcastName = displayName;
   now.episodeIndex = i;
+  now.episodeGuid = ep.guid ?? null;
   now.title = ep.title;
   const pos = `${i + 1}/${episodes.length}`;
-  return `> ${displayName} \u2014 ${ep.title} (episode ${pos}, newest first)`;
+  recordPlay(`Podcast \xB7 ${displayName} \u2014 ${ep.title}`);
+  return `> ${displayName} \u2014 ${ep.title} (episode ${pos}, newest first)` + (start ? ` \xB7 resuming at ${elapsed(start)} if the stream supports seeking` : "");
 }
 async function playQuery(target) {
   const { feedUrl, name } = await resolveFeed(target);
@@ -1715,7 +1994,11 @@ function requireCurrent() {
     throw new Error("No podcast is playing. Use podcast_play first.");
   return now.podcastFeed;
 }
-function locateEpisode(episodes, title, index) {
+function locateEpisode(episodes, title, index, guid = null) {
+  if (guid) {
+    const match = episodes.findIndex((ep) => ep.guid === guid);
+    if (match >= 0) return match;
+  }
   let found = -1;
   episodes.forEach((ep, i) => {
     if (title && ep.title === title && (found < 0 || Math.abs(i - index) < Math.abs(found - index))) found = i;
@@ -1724,7 +2007,7 @@ function locateEpisode(episodes, title, index) {
 }
 async function step(offset) {
   return playEpisode(requireCurrent(), now.podcastName, (episodes) => {
-    const i = locateEpisode(episodes, now.title, now.episodeIndex) + offset;
+    const i = locateEpisode(episodes, now.title, now.episodeIndex, now.episodeGuid) + offset;
     if (offset > 0 && i >= episodes.length) throw new Error(`Already at the oldest episode (${episodes.length} available).`);
     if (offset < 0 && i < 0) throw new Error("Already at the newest episode.");
     return Math.max(0, Math.min(i, episodes.length - 1));
@@ -1738,6 +2021,14 @@ function prev3() {
 }
 function resume3() {
   return step(0);
+}
+function resumeLast() {
+  const saved = lastPodcast();
+  return playEpisode(saved.feed, saved.name, (episodes) => {
+    const i = episodes.findIndex((ep) => episodeKey(saved.feed, ep) === saved.key);
+    if (i < 0) throw new Error("The saved episode is no longer in the loaded feed. Use /podcast to play the newest episode.");
+    return i;
+  });
 }
 
 // src/sources/hoer.ts
@@ -1809,6 +2100,7 @@ async function play3() {
   now.state = "playing";
   now.source = "hoer";
   now.title = title ?? "H\xD6R Berlin";
+  recordPlay(`H\xD6R \xB7 ${now.title}`);
   return `> H\xD6R Berlin \u2014 ${title ?? "current show"}`;
 }
 async function resume4() {
@@ -1819,7 +2111,7 @@ async function resume4() {
 import { execFileSync as execFileSync4 } from "node:child_process";
 import { existsSync as existsSync5 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { join as join8 } from "node:path";
+import { join as join9 } from "node:path";
 var icon = { ok: "\u2713", warn: "!", fail: "\u2717" };
 function onPath(bin) {
   try {
@@ -1843,7 +2135,7 @@ function checkYtDlp() {
 }
 function checkSpotify() {
   const hasId = !!process.env.SPOTIFY_CLIENT_ID;
-  const hasToken = existsSync5(join8(homedir3(), ".pirate-radio", "spotify.json"));
+  const hasToken = existsSync5(join9(homedir3(), ".pirate-radio", "spotify.json"));
   if (!hasId && !hasToken)
     return { level: "warn", label: "Spotify", detail: "not configured \u2014 set SPOTIFY_CLIENT_ID, then /spotify-login (optional)" };
   if (hasId && !hasToken)
@@ -1904,6 +2196,7 @@ ${summary}`;
 
 // src/tools.ts
 var noArgs = { type: "object", properties: {}, additionalProperties: false };
+var favoriteNumber = { type: "object", properties: { number: { type: "integer", minimum: 1 } }, required: ["number"] };
 var tools = [
   {
     name: "radio_list",
@@ -1911,6 +2204,58 @@ var tools = [
     schema: noArgs,
     handler: () => `Genres: ${list()}
 ${describe()}`
+  },
+  {
+    name: "radio_favorite",
+    description: "Save the current radio station to favorites.",
+    schema: noArgs,
+    handler: () => {
+      if (now.source !== "radio" || !now.genre || !now.stationName) throw new Error("Play a radio station first.");
+      return addFavorite(now.genre, now.stationName);
+    }
+  },
+  {
+    name: "radio_favorites",
+    description: "List saved stations with their numbers.",
+    schema: noArgs,
+    handler: favoritesList
+  },
+  {
+    name: "radio_play_favorite",
+    description: "Play a saved station by its number in radio_favorites.",
+    schema: favoriteNumber,
+    handler: async (a) => {
+      const station = await playFavorite(a.number);
+      return `> ${now.genre} \u2014 ${station.name}`;
+    }
+  },
+  {
+    name: "radio_unfavorite",
+    description: "Remove the numbered station from radio_favorites.",
+    schema: favoriteNumber,
+    handler: (a) => `Removed ${favoriteAt(a.number, true).name} from favorites.`
+  },
+  {
+    name: "radio_history",
+    description: "List the 20 most recent playback starts, newest first.",
+    schema: noArgs,
+    handler: historyList
+  },
+  {
+    name: "radio_clear_history",
+    description: "Clear listening history, keeping favorites and podcast bookmarks.",
+    schema: noArgs,
+    handler: clearHistory
+  },
+  {
+    name: "podcast_resume",
+    description: "Continue the last podcast episode from its saved position, even after a stop or restart.",
+    schema: noArgs,
+    handler: () => {
+      if (now.source === "podcast") return resumePlayback();
+      releaseForMediaResolution();
+      return resumeLast();
+    }
   },
   {
     name: "radio_play",
@@ -1935,39 +2280,13 @@ ${describe()}`
     name: "radio_next",
     description: "Next station (radio), next track (Spotify/Apple Music), or next-older episode (podcast).",
     schema: noArgs,
-    handler: async () => {
-      if (now.source === "spotify") {
-        await playbackEffect(() => skipNext());
-        return "Next track.";
-      }
-      if (now.source === "applemusic") {
-        await playbackEffect(() => next());
-        return "Next track.";
-      }
-      if (now.source === "podcast") return next3();
-      if (now.source === "hoer") throw new Error("H\xD6R is a single live channel \u2014 nothing to skip to.");
-      const st = await next2();
-      return `Next: ${now.genre} \u2014 ${st.name}`;
-    }
+    handler: () => skip("next")
   },
   {
     name: "radio_prev",
     description: "Previous station (radio), previous track (Spotify/Apple Music), or next-newer episode (podcast).",
     schema: noArgs,
-    handler: async () => {
-      if (now.source === "spotify") {
-        await playbackEffect(() => skipPrev());
-        return "Previous track.";
-      }
-      if (now.source === "applemusic") {
-        await playbackEffect(() => prev());
-        return "Previous track.";
-      }
-      if (now.source === "podcast") return prev3();
-      if (now.source === "hoer") throw new Error("H\xD6R is a single live channel \u2014 nothing to skip to.");
-      const st = await prev2();
-      return `Prev: ${now.genre} \u2014 ${st.name}`;
-    }
+    handler: () => skip("prev")
   },
   {
     name: "radio_pause",
@@ -2016,7 +2335,7 @@ ${describe()}`
   },
   {
     name: "radio_now_playing",
-    description: "Show what is currently playing, including the song on air for radio stations that publish it.",
+    description: "Show current playback, including radio track titles when available and podcast progress with mpv.",
     schema: noArgs,
     handler: async () => {
       if (now.source === "spotify") {
@@ -2032,7 +2351,8 @@ ${describe()}`
         }
       }
       const song = now.source === "radio" && now.state === "playing" ? await streamTitle(now.stationName) : null;
-      return describe(song);
+      const progress = now.source === "podcast" && now.state !== "stopped" ? await podcastProgress() : null;
+      return describe(song, progress);
     }
   },
   {
@@ -2047,9 +2367,9 @@ ${describe()}`
       if (["radio", "podcast", "hoer"].includes(now.source ?? "") && now.state !== "stopped") {
         if (!await setVolume(now.volume))
           return `vol ${now.volume} (applies from the next station/episode \u2014 ffplay can't change volume live; install mpv)`;
-      } else if (now.source === "spotify" && now.state === "playing") {
+      } else if (now.source === "spotify" && now.state !== "stopped") {
         await setVolume2(now.volume);
-      } else if (now.source === "applemusic" && now.state === "playing") {
+      } else if (now.source === "applemusic" && now.state !== "stopped") {
         setVolume3(now.volume);
       }
       return `vol ${now.volume}`;
@@ -2081,12 +2401,8 @@ ${loginUrl()}`
     name: "spotify_play_playlist",
     description: "Play anything on Spotify: a spotify: URI, an open.spotify.com URL, one of your playlists by name, or free text (searches the catalog: track > album > playlist > show). Requires Premium + a Spotify client.",
     schema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
-    handler: async (a) => {
-      const wasAppleMusic = now.source === "applemusic";
-      const out = await playContext(String(a.target));
-      if (wasAppleMusic) await playbackEffect(() => pauseIfRunning());
-      return out;
-    }
+    // Pass the handoff to the locked playback step without an import cycle.
+    handler: (a) => playContext(String(a.target), pauseIfRunning)
   },
   {
     name: "spotify_search",
@@ -2106,7 +2422,7 @@ ${loginUrl()}`
   },
   {
     name: "spotify_transfer",
-    description: "Move Spotify playback to another device, by name (substring) or device id.",
+    description: "Move Spotify playback by device id, full name, or unique partial name. Preserve pause.",
     schema: { type: "object", properties: { device: { type: "string" } }, required: ["device"] },
     handler: (a) => transfer(String(a.device))
   },
@@ -2135,17 +2451,34 @@ ${loginUrl()}`
     handler: () => doctor()
   }
 ];
+async function skip(direction) {
+  if (now.source === "hoer") throw new Error("H\xD6R is a single live channel \u2014 nothing to skip to.");
+  if (now.source === "podcast") {
+    releaseForMediaResolution();
+    return podcast_exports[direction]();
+  }
+  if (now.source === "spotify" || now.source === "applemusic") {
+    if (now.source === "spotify") await (direction === "next" ? skipNext() : skipPrev());
+    else applemusic_exports[direction]();
+    return direction === "next" ? "Next track." : "Previous track.";
+  }
+  const st = await radio_exports[direction]();
+  return `${direction === "next" ? "Next" : "Prev"}: ${now.genre} \u2014 ${st.name}`;
+}
 async function resumePlayback() {
-  if (["radio", "podcast", "hoer"].includes(now.source ?? "") && await playbackEffect(() => setPaused(false))) {
+  if (["radio", "podcast", "hoer"].includes(now.source ?? "") && await setPaused(false)) {
     now.state = "playing";
     return "> Resumed at the current position.";
   }
-  if (now.source === "spotify") await playbackEffect(() => resume());
-  else if (now.source === "applemusic") await playbackEffect(() => resume2());
-  else if (now.source === "podcast") return resume3();
-  else if (now.source === "hoer") return resume4();
-  else if (now.source === "radio" && now.genre) await playGenre(now.genre, now.stationIndex);
-  else throw new Error("Nothing to resume. Use radio_play, podcast_play, spotify_play_playlist, or music_play.");
+  if (now.source === "spotify") await resume();
+  else if (now.source === "applemusic") resume2();
+  else if (now.source === "podcast" || now.source === "hoer") {
+    releaseForMediaResolution();
+    return now.source === "podcast" ? resume3() : resume4();
+  } else if (now.source === "radio" && now.genre) {
+    const station = await playGenre(now.genre, now.stationIndex);
+    return `> Resumed: ${now.genre} \u2014 ${station.name}`;
+  } else throw new Error("Nothing to resume. Use radio_play, podcast_play, spotify_play_playlist, or music_play.");
   now.state = "playing";
   return "> Resumed.";
 }
@@ -2192,9 +2525,9 @@ test("hosts() is non-empty and unique", () => {
   assert.strictEqual(new Set(h).size, h.length, "hosts() has duplicates");
 });
 test("all orphan sweep sites require a session-specific marker, never a host", () => {
-  const src = join9(dirname4(fileURLToPath3(import.meta.url)), "..", "src");
+  const src = join10(dirname4(fileURLToPath3(import.meta.url)), "..", "src");
   for (const file of ["player.ts", "watchdog.ts", "index.ts"]) {
-    const body = readFileSync8(join9(src, file), "utf8");
+    const body = readFileSync9(join10(src, file), "utf8");
     assert.match(body, /findOrphanPlayers\(playerMarker\(/);
     assert.ok(!/\bhosts\(\)/.test(body), `${file}: cleanup must not match stream hosts`);
   }
@@ -2253,10 +2586,10 @@ test("tools registry: every slash command maps to a real tool", () => {
 });
 test("command files invoke registered CLI tools", () => {
   const here3 = dirname4(fileURLToPath3(import.meta.url));
-  const commandDir = join9(here3, "..", "commands");
+  const commandDir = join10(here3, "..", "commands");
   const toolNames = new Set(tools.map((t) => t.name));
   for (const file of readdirSync2(commandDir).filter((f) => f.endsWith(".md"))) {
-    const body = readFileSync8(join9(commandDir, file), "utf8").replace(/\r\n/g, "\n");
+    const body = readFileSync9(join10(commandDir, file), "utf8").replace(/\r\n/g, "\n");
     const m = body.match(/!`node "\$\{CLAUDE_PLUGIN_ROOT\}\/dist\/cli\.js" ([a-z_]+)/) ?? body.match(/```!\nnode "\$\{CLAUDE_PLUGIN_ROOT\}\/dist\/cli\.js" ([a-z_]+) --stdin=[a-z]+ <<'PIRATE_RADIO_ARGS'\n\$ARGUMENTS\nPIRATE_RADIO_ARGS\n```/);
     assert.ok(m, `${file}: missing CLI invocation`);
     assert.ok(toolNames.has(m[1]), `${file}: invokes missing tool ${m[1]}`);
@@ -2305,6 +2638,28 @@ test("podcast: stepping follows the current episode when the feed gains new ones
   assert.strictEqual(locateEpisode(eps("X", "B", "Y", "B"), "B", 3), 3);
   assert.strictEqual(locateEpisode(eps("A", "B"), "gone", 1), 1);
   assert.strictEqual(locateEpisode(eps("A", "B"), null, 0), 0);
+});
+test("podcast: a GUID follows renamed episodes and distinguishes identical titles", () => {
+  const { episodes } = parseFeed(`<rss><channel>
+    <item><title>Daily</title><guid>new</guid><enclosure url="https://cdn.example.com/new.mp3"/></item>
+    <item><title>Daily</title><guid isPermaLink="false"><![CDATA[ep-1]]></guid>
+      <enclosure url="https://cdn.example.com/1.mp3"/></item>
+    <item><title>Updated</title><guid>ep-2</guid><enclosure url="https://cdn.example.com/2.mp3"/></item>
+  </channel></rss>`);
+  assert.strictEqual(locateEpisode(episodes, "Daily", 0, "ep-1"), 1);
+  assert.strictEqual(locateEpisode(episodes, "Original", 1, "ep-2"), 2);
+  assert.strictEqual(locateEpisode(episodes, "Daily", 0, null), 0);
+});
+test("podcast: skip artwork, documents and invalid enclosures when selecting audio", () => {
+  const { episodes } = parseFeed(`<rss><channel>
+    <item><title>Notes</title><enclosure type="application/pdf" url="https://cdn.example.com/notes.pdf"/></item>
+    <item><title>Broken</title><enclosure url=" "/></item>
+    <item><title>Episode</title>
+      <enclosure url="https://cdn.example.com/art.jpg" type="image/jpeg"/>
+      <enclosure type='audio/mpeg' url='https://cdn.example.com/ep.mp3'/>
+    </item>
+  </channel></rss>`);
+  assert.deepStrictEqual(episodes, [{ title: "Episode", url: "https://cdn.example.com/ep.mp3" }]);
 });
 test("spotify: authorization code is accepted bare or inside the pasted redirect URL", () => {
   assert.strictEqual(authorizationCode("AQBx-y_z"), "AQBx-y_z");
@@ -2366,10 +2721,10 @@ test("state/tool edge cases: blank volume is rejected; no source describes as st
   }
 });
 test("version is identical in package.json, plugin.json and the MCP server", () => {
-  const root2 = join9(dirname4(fileURLToPath3(import.meta.url)), "..");
-  const pkg = JSON.parse(readFileSync8(join9(root2, "package.json"), "utf8")).version;
-  const plugin = JSON.parse(readFileSync8(join9(root2, ".claude-plugin", "plugin.json"), "utf8")).version;
-  const server = readFileSync8(join9(root2, "src", "index.ts"), "utf8").match(/name: "radiohead", version: "([^"]+)"/)?.[1];
+  const root2 = join10(dirname4(fileURLToPath3(import.meta.url)), "..");
+  const pkg = JSON.parse(readFileSync9(join10(root2, "package.json"), "utf8")).version;
+  const plugin = JSON.parse(readFileSync9(join10(root2, ".claude-plugin", "plugin.json"), "utf8")).version;
+  const server = readFileSync9(join10(root2, "src", "index.ts"), "utf8").match(/name: "radiohead", version: "([^"]+)"/)?.[1];
   assert.strictEqual(plugin, pkg);
   assert.strictEqual(server, pkg);
 });

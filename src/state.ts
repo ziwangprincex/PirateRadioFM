@@ -28,6 +28,7 @@ export interface NowPlaying {
   podcastFeed: string | null;     // RSS feed URL of the current podcast
   podcastName: string | null;     // podcast (channel) display name
   episodeIndex: number;           // 0 = newest episode in the feed
+  episodeGuid: string | null;     // stable across new releases and title edits
 }
 
 const stateDir = dataDir();
@@ -46,6 +47,7 @@ const defaults: NowPlaying = {
   podcastFeed: null,
   podcastName: null,
   episodeIndex: 0,
+  episodeGuid: null,
 };
 
 interface Transaction { draft: NowPlaying; base: NowPlaying; revision?: number; session: string; release?: () => void; }
@@ -75,6 +77,7 @@ function ensureCurrent(tx: Transaction, current: NowPlaying): void {
   }
 }
 export async function withState<T>(fn: () => Promise<T> | T, mutation = false): Promise<T> {
+  checkCancelled();
   const base = withCrossProcessLock(stateLockPath, () => {
     const state = snapshot();
     if (mutation) {
@@ -91,12 +94,14 @@ export async function withState<T>(fn: () => Promise<T> | T, mutation = false): 
       withCrossProcessLock(stateLockPath, () => {
         const latest = snapshot();
         ensureCurrent(tx, latest);
+        let changed = false;
         for (const key of Object.keys(defaults) as (keyof NowPlaying)[]) {
           if (key === "revision" || tx.draft[key] === tx.base[key]) continue;
           if (latest[key] !== tx.base[key]) throw new Error(`Concurrent state update: ${key}`);
           (latest as unknown as Record<string, unknown>)[key] = tx.draft[key];
+          changed = true;
         }
-        writeSnapshot(latest);
+        if (changed) writeSnapshot(latest);
       });
       return out;
     } finally { tx.release?.(); }
@@ -113,6 +118,7 @@ export async function playbackEffect<T>(fn: () => Promise<T> | T): Promise<T> {
   const release = () => { releasePlayback?.(); releaseSession(); };
   try { releasePlayback = await acquireAsyncCrossProcessLock(join(stateDir, "playback.lock"), operationSignal()); }
   catch (e) { releaseSession(); throw e; }
+  let handedOff = false;
   try {
     checkCancelled();
     if (tx) withCrossProcessLock(stateLockPath, () => {
@@ -126,9 +132,20 @@ export async function playbackEffect<T>(fn: () => Promise<T> | T): Promise<T> {
       tx.base = current;
       tx.draft = draft;
       tx.release = release;
+      handedOff = true;
     });
     return await fn();
-  } finally { if (!tx?.release) release(); }
+  } finally { if (!handedOff) release(); }
+}
+
+// A control can discover under lock that it needs fresh media (e.g. the
+// paused player exited). Only yield before any effect. The source re-enters
+// playbackEffect after resolution, checking the original revision again.
+export function releaseForMediaResolution(): void {
+  const tx = transactions.getStore();
+  if (!tx?.release) return;
+  tx.release();
+  tx.release = undefined;
 }
 
 // Internal read that the lock helper wraps. Also used by saveState so the
@@ -150,6 +167,7 @@ const fieldType: Record<keyof NowPlaying, "string" | "number"> = {
   podcastFeed: "string",
   podcastName: "string",
   episodeIndex: "number",
+  episodeGuid: "string",
 };
 
 function loadStateUnlocked(): void {
@@ -180,6 +198,10 @@ function loadStateUnlocked(): void {
     else target[key] = defaults[key];
   }
   if (!Number.isSafeInteger(now.revision) || now.revision < 0) now.revision = 0;
+  if (!Number.isSafeInteger(now.episodeIndex) || now.episodeIndex < 0) now.episodeIndex = 0;
+  if (!Number.isSafeInteger(now.stationIndex)) now.stationIndex = 0;
+  if (!Number.isFinite(now.volume)) now.volume = defaults.volume;
+  now.volume = Math.max(0, Math.min(100, Math.round(now.volume)));
 }
 
 function saveStateUnlocked(): void { writeSnapshot({ ...now }); }
@@ -199,8 +221,8 @@ export function saveState(): void {
   withCrossProcessLock(stateLockPath, () => saveStateUnlocked());
 }
 
-// `song`: the track on air, when the caller could read it from the stream.
-export function describe(song: string | null = null): string {
+// Live metadata and progress only belong to this status query.
+export function describe(song: string | null = null, progress: string | null = null): string {
   if (now.state === "stopped" || !now.source) return "Stopped.";
   // Reconcile with reality for the local-player paths (radio, podcast): if the
   // mpv/ffplay we recorded is dead (crashed, OOM, user-kill), the on-disk state
@@ -208,14 +230,16 @@ export function describe(song: string | null = null): string {
   // We don't do this for Spotify/Apple Music — their players are remote apps
   // and we'd need an API/osascript call.
   const localSource = now.source === "radio" || now.source === "podcast" || now.source === "hoer";
-  if (localSource && now.state === "playing" && livePlayerCountUnlocked() === 0) {
+  if (localSource && livePlayerCountUnlocked() === 0) {
+    if (now.source === "podcast") return "Stopped (player exited). Use /resume to continue from the last saved position, or the beginning if none was saved.";
+    if (now.state === "paused") return "Stopped (player exited). Use /resume to reconnect.";
     return "Stopped (player exited unexpectedly).";
   }
   const what =
     now.source === "radio"
       ? `${now.genre} radio — ${now.stationName}${song ? ` — ♪ ${song}` : ""}`
       : now.source === "podcast"
-        ? `Podcast ${now.podcastName ?? "(unknown)"} — ${now.title ?? "(unknown)"}`
+        ? `Podcast ${now.podcastName ?? "(unknown)"} — ${now.title ?? "(unknown)"}${progress ? ` (${progress})` : ""}`
         : now.source === "hoer"
           ? `HÖR Berlin — ${now.title ?? "(unknown)"}`
           : now.source === "applemusic"

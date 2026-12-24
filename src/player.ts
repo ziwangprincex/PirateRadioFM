@@ -9,6 +9,7 @@ import { killPid, killPidAsync, killSameProcess, killSameProcessAsync, sameProce
 import { addPlayer, addWatchdog, drainAll, removePlayer, removeWatchdog, livePlayers, markNoStreamTitle } from "./registry.js";
 import { mpvCommand } from "./ipc.js";
 import { checkCancelled, operationSignal, wait } from "./http.js";
+import { beginPodcast, checkpoint, readProgress, savedPosition, type EpisodeRef } from "./library.js";
 
 type Player = "mpv" | "ffplay";
 
@@ -55,7 +56,11 @@ export function installHint(): string {
 export async function stop(id = sessionId()): Promise<void> {
   const { players, watchdogs } = drainAll(id);
   await Promise.all([
-    ...players.map(async (p) => { await killSameProcessAsync(p.pid, p.token); removeIpc(p.ipc); }),
+    ...players.map(async (p) => {
+      if (p.podcastRun) await checkpoint(p, true);
+      await killSameProcessAsync(p.pid, p.token);
+      removeIpc(p.ipc);
+    }),
     ...watchdogs.filter((w) => w.pid !== process.pid).map((w) => killSameProcessAsync(w.pid, w.token)),
   ]);
   await Promise.all(findOrphanPlayers(playerMarker(id)).map((pid) => killPidAsync(pid)));
@@ -86,16 +91,27 @@ function removeIpc(ipc: string | undefined): void {
   // Never recursive: older entries share one directory between players.
   if (basename(dirname(ipc)).startsWith("pr-")) { try { rmdirSync(dirname(ipc)); } catch {} }
 }
-export async function play(url: string, volume: number): Promise<void> {
+interface PlayOptions {
+  episode?: EpisodeRef;
+  // Signed number of stations still available in this direction.
+  alternatives?: number;
+  host?: { pid: number; token: string | null };
+}
+export async function play(url: string, volume: number, options: PlayOptions = {}): Promise<number> {
   checkCancelled();
   const player = detect();
   if (!player) throw new Error(installHint());
   await stop();
+  checkCancelled();
+  const podcastRun = player === "mpv" && options.episode ? randomUUID() : undefined;
+  const start = options.episode ? savedPosition(options.episode.key) : 0;
   const marker = playerMarker();
   const ipc = player === "mpv" ? ipcPath() : undefined;
   const args = player === "mpv"
-    ? ["--no-config", "--no-video", "--really-quiet", `--title=${marker}`, `--input-ipc-server=${ipc}`, `--volume=${volume}`, "--", url]
-    : ["-nodisp", "-autoexit", "-loglevel", "quiet", "-window_title", marker, "-volume", String(volume), "-i", url];
+    ? ["--no-config", "--no-video", "--really-quiet", `--title=${marker}`, `--input-ipc-server=${ipc}`, `--volume=${volume}`,
+       ...(start ? [`--start=${start}`] : []), "--", url]
+    : ["-nodisp", "-autoexit", "-loglevel", "quiet", "-window_title", marker, "-volume", String(volume),
+       ...(start ? ["-ss", String(start)] : []), "-i", url];
   const child = spawn(player, args, { stdio: "ignore", detached: true, windowsHide: true });
   const pid = child.pid;
   let error: Error | undefined;
@@ -105,7 +121,7 @@ export async function play(url: string, volume: number): Promise<void> {
     if (!pid) throw new Error("Audio player did not start");
     let host: string | undefined;
     try { host = new URL(url).host; } catch {}
-    addPlayer(pid, host, { ipc, player, url });
+    addPlayer(pid, host, { ipc, player, url, podcastRun });
     child.on("exit", () => { try { removePlayer(pid); } catch {} });
     if (ipc) {
       // mpv opens its socket within tens of ms; a coarse retry interval would
@@ -118,8 +134,10 @@ export async function play(url: string, volume: number): Promise<void> {
         catch (e) { if (Date.now() >= deadline) throw e; await wait(10); }
       }
     }
-    spawnWatchdog(pid);
+    spawnWatchdog(pid, options, !!podcastRun);
+    if (options.episode) beginPodcast(options.episode, podcastRun ?? null, start);
     child.unref();
+    return start;
   } catch (e) {
     if (pid) { await killPidAsync(pid); removePlayer(pid); }
     removeIpc(ipc);
@@ -136,8 +154,27 @@ export async function setPaused(paused: boolean): Promise<boolean> {
   for (const p of players) {
     if (!sameProcess(p.pid, p.token)) throw new Error("Player exited");
     if (p.ipc) await mpvCommand(p.ipc, ["set_property", "pause", paused]);
+    if (paused && p.podcastRun) await checkpoint(p);
   }
   return true;
+}
+
+export function elapsed(seconds: number): string {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${hours ? hours + ":" + pad(minutes) : minutes}:${pad(Math.floor(seconds % 60))}`;
+}
+
+// Read both values in parallel. Duration can be unavailable for a stream even
+// when mpv knows its current position. Neither query should prevent a status
+// report if the player is still starting up or has just exited.
+export async function podcastProgress(): Promise<string | null> {
+  const ipc = livePlayers()[0]?.ipc;
+  if (!ipc) return null;
+  const sample = await readProgress(ipc);
+  if (!sample) return null;
+  return elapsed(sample.position) + (sample.duration ? "/" + elapsed(sample.duration) : "");
 }
 
 // The song on air, from the stream's in-band ICY metadata. mpv exposes what it
@@ -249,14 +286,16 @@ export async function setVolume(volume: number): Promise<boolean> {
   }
   return true;
 }
-function spawnWatchdog(playerPid: number): void {
+function spawnWatchdog(playerPid: number, options: PlayOptions, trackProgress: boolean): void {
   const anchor = readAnchor();
-  if (anchor && anchorAlive(anchor)) { spawnWatchdogProc("file", anchor.pid, anchor.token, playerPid); return; }
-  const host = hostProcess();
-  if (host) spawnWatchdogProc("pid", host.pid, host.token, playerPid);
+  const alternatives = options.alternatives ?? 0;
+  if (anchor && anchorAlive(anchor)) { spawnWatchdogProc("file", anchor.pid, anchor.token, playerPid, alternatives); return; }
+  const host = options.host ?? hostProcess();
+  if (host) spawnWatchdogProc("pid", host.pid, host.token, playerPid, alternatives);
+  else if (trackProgress || alternatives) spawnWatchdogProc("standalone", playerPid, null, playerPid, alternatives);
 }
-function spawnWatchdogProc(kind: "file" | "pid", anchorPid: number, token: string | null, playerPid: number): void {
-  const wd = spawn(process.execPath, [join(here, "watchdog.js"), String(anchorPid), token ?? "", String(playerPid), kind, sessionId(), procStartToken(playerPid) ?? ""],
+function spawnWatchdogProc(kind: "file" | "pid" | "standalone", anchorPid: number, token: string | null, playerPid: number, alternatives: number): void {
+  const wd = spawn(process.execPath, [join(here, "watchdog.js"), String(anchorPid), token ?? "", String(playerPid), kind, sessionId(), procStartToken(playerPid) ?? "", String(alternatives)],
     { stdio: "ignore", detached: true, windowsHide: true, env: sessionEnvironment() });
   wd.on("error", () => { if (wd.pid) { try { removeWatchdog(wd.pid); } catch {} } });
   if (wd.pid) {

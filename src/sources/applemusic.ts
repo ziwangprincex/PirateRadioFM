@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { now, playbackEffect } from "../state.js";
 import { stop as stopLocal } from "../player.js";
 import * as spotify from "./spotify.js";
+import { recordPlay } from "../library.js";
 
 function assertMac(): void {
   if (process.platform !== "darwin")
@@ -71,6 +72,7 @@ export async function play(target: string): Promise<string> {
     now.state = "playing";
     now.source = "applemusic";
     now.title = title;
+    recordPlay(`Apple Music · ${title}`);
     return `> Apple Music (${played}): ${title}`;
   });
 }

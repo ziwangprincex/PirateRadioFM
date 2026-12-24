@@ -96,8 +96,8 @@ export function acceptedGenres(): string[] {
 
 export function resolveGenre(input: string): string | null {
   const id = input.trim().toLowerCase();
-  if (catalog.genres[id]) return id;
-  return catalog.aliases[id] ?? null;
+  if (Object.hasOwn(catalog.genres, id)) return id;
+  return Object.hasOwn(catalog.aliases, id) ? catalog.aliases[id] : null;
 }
 
 export function genreInfo(id: string): Genre | null {

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { now, playbackEffect } from "../state.js";
 import { stop as stopLocal } from "../player.js";
+import { recordPlay } from "../library.js";
 
 const API = "https://api.spotify.com/v1";
 const AUTH = "https://accounts.spotify.com";
@@ -41,7 +42,7 @@ interface SpotifyItem {
 }
 interface PagedItems { items?: SpotifyItem[] | null; }
 type SearchResponse = Partial<Record<`${SearchType}s`, PagedItems>>;
-interface DevicesResponse { devices?: Array<Partial<Device>> | null; }
+interface DevicesResponse { devices?: Array<Partial<Device> | null> | null; }
 interface PlayerResponse {
   item?: SpotifyItem | null;
   is_playing?: boolean;
@@ -206,7 +207,7 @@ function statusError(status: number, message: string): Error {
 export async function listPlaylists(): Promise<string> {
   const r = await api("/me/playlists?limit=20");
   const j = (await r.json()) as PagedItems;
-  const items = (j.items ?? []).map((p) => `• ${p.name}  [${p.uri}]`);
+  const items = (j.items ?? []).filter((p) => p?.uri).map((p) => `• ${p.name}  [${p.uri}]`);
   return items.length ? items.join("\n") : "No playlists found.";
 }
 
@@ -263,35 +264,46 @@ async function searchBest(query: string): Promise<{ uri: string; name: string } 
 
 // --- devices ----------------------------------------------------------------
 
-interface Device { id: string; name: string; type: string; is_active: boolean; }
+interface Device { id: string; name: string; type?: string; is_active?: boolean; }
 
 async function deviceList(): Promise<Device[]> {
   const r = await api("/me/player/devices");
   const j = (await r.json()) as DevicesResponse;
-  return (j.devices ?? []).filter((d): d is Device => typeof d.id === "string");
+  return (j.devices ?? []).filter((d): d is Device =>
+    typeof d?.id === "string" && d.id !== "" && typeof d.name === "string");
 }
 
 export async function devices(): Promise<string> {
   const ds = await deviceList();
   if (ds.length === 0)
     return "No Spotify devices online. Open Spotify on your computer/phone, then retry.";
-  return ds.map((d) => `${d.is_active ? "> " : "• "}${d.name} (${d.type})  [${d.id}]`).join("\n");
+  return ds.map((d) => `${d.is_active ? "> " : "• "}${d.name} (${d.type ?? "unknown"})  [${d.id}]`).join("\n");
 }
 
-// Move playback to a device picked by (case-insensitive) name substring or id.
+// Prefer an id or full name. A partial name must identify one device.
 export async function transfer(nameOrId: string): Promise<string> {
   const ds = await deviceList();
-  const q = nameOrId.trim().toLowerCase();
-  const hit = ds.find((d) => d.id === nameOrId) ?? ds.find((d) => d.name.toLowerCase().includes(q));
+  const input = nameOrId.trim();
+  const q = input.toLowerCase();
+  const byId = ds.find((d) => d.id === input);
+  const exact = ds.filter((d) => d.name.toLowerCase() === q);
+  const matches = exact.length ? exact : ds.filter((d) => d.name.toLowerCase().includes(q));
+  if (!byId && matches.length > 1) {
+    const choices = matches.map((d) => `${d.name} [${d.id}]`).join(", ");
+    throw new Error(`"${input}" matches multiple devices. Use a device ID: ${choices}.`);
+  }
+  const hit = byId ?? matches[0];
   if (!hit) {
     const names = ds.map((d) => d.name).join(", ") || "(none online)";
     throw new Error(`No device matching "${nameOrId}". Online: ${names}`);
   }
-  await api("/me/player", {
+  // A device change should preserve pause and never start a second source.
+  // Resolve the device list outside the playback lock, then check the intent.
+  await playbackEffect(() => api("/me/player", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ device_ids: [hit.id], play: true }),
-  });
+    body: JSON.stringify({ device_ids: [hit.id] }),
+  }));
   return `Playback moved to ${hit.name}.`;
 }
 
@@ -299,10 +311,10 @@ export async function transfer(nameOrId: string): Promise<string> {
 
 export async function nowPlayingLine(): Promise<string> {
   const r = await api("/me/player");
-  if (r.status === 204) return "Spotify: nothing playing.";
+  if (r.status === 204) return "nothing playing.";
   const j = (await r.json()) as PlayerResponse;
   const item = j.item;
-  if (!item) return "Spotify: nothing playing.";
+  if (!item) return "nothing playing.";
   const who = (item.artists ?? []).map((a) => a.name).join(", ") || item.show?.name || "";
   const t = (ms: number) => `${Math.floor(ms / 60000)}:${String(Math.floor((ms % 60000) / 1000)).padStart(2, "0")}`;
   const pos = Number.isFinite(j.progress_ms) && Number.isFinite(item.duration_ms)
@@ -330,13 +342,13 @@ function playBody(uri: string): string {
 // Play anything: a spotify: URI, an open.spotify.com URL, one of the user's
 // playlists by name, or free text (falls back to a catalog search, best hit
 // in track > album > playlist > show order).
-export async function playContext(uriOrName: string): Promise<string> {
+export async function playContext(uriOrName: string, pauseAppleMusic: () => void): Promise<string> {
   let uri = urlToUri(uriOrName.trim());
   let displayName = uriOrName;
   if (!uri.startsWith("spotify:")) {
     const r = await api("/me/playlists?limit=50");
     const j = (await r.json()) as PagedItems;
-    const hit = (j.items ?? []).find((p) => p.name?.toLowerCase() === uriOrName.toLowerCase());
+    const hit = (j.items ?? []).find((p) => p?.name?.toLowerCase() === uri.toLowerCase());
     if (hit?.uri) {
       uri = hit.uri;
       displayName = hit.name ?? uriOrName;
@@ -354,10 +366,12 @@ export async function playContext(uriOrName: string): Promise<string> {
   await playbackEffect(async () => {
     await playWithRecovery(playBody(uri));
     await stopLocal();
+    if (now.source === "applemusic") pauseAppleMusic();
   });
   now.state = "playing";
   now.source = "spotify";
   now.title = displayName;
+  recordPlay(`Spotify · ${displayName}`);
   return `Playing ${displayName} on your Spotify device.`;
 }
 
@@ -394,7 +408,7 @@ async function launchAndWaitForDevice(): Promise<string | null> {
     await wait(2000);
     try {
       const ds = await deviceList();
-      const d = ds.find((x) => x.type.toLowerCase() === "computer") ?? ds[0];
+      const d = ds.find((x) => x.type?.toLowerCase() === "computer") ?? ds[0];
       if (d) return d.id;
     } catch {
       checkCancelled();

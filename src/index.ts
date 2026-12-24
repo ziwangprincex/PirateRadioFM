@@ -83,7 +83,7 @@ function armStdinClose(): void {
 }
 
 const server = new Server(
-  { name: "radiohead", version: "0.2.3" },
+  { name: "radiohead", version: "0.3.0" },
   { capabilities: { tools: {} } }
 );
 

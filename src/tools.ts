@@ -6,14 +6,16 @@ import * as podcast from "./sources/podcast.js";
 import * as applemusic from "./sources/applemusic.js";
 import * as hoer from "./sources/hoer.js";
 import * as player from "./player.js";
-import { now, describe, playbackEffect, withState } from "./state.js";
+import { now, describe, playbackEffect, releaseForMediaResolution, withState } from "./state.js";
 import { doctor } from "./doctor.js";
 import { aliases } from "./stations.js";
+import { addFavorite, favoritesList, favoriteAt, historyList, clearHistory } from "./library.js";
 
 type Handler = (args: any) => Promise<string> | string;
 interface Tool { name: string; description: string; schema: any; handler: Handler; }
 
 const noArgs = { type: "object", properties: {}, additionalProperties: false };
+const favoriteNumber = { type: "object", properties: { number: { type: "integer", minimum: 1 } }, required: ["number"] };
 
 export const tools: Tool[] = [
   {
@@ -21,6 +23,58 @@ export const tools: Tool[] = [
     description: "List available built-in radio genres and current playback state.",
     schema: noArgs,
     handler: () => `Genres: ${radio.list()}\n${describe()}`,
+  },
+  {
+    name: "radio_favorite",
+    description: "Save the current radio station to favorites.",
+    schema: noArgs,
+    handler: () => {
+      if (now.source !== "radio" || !now.genre || !now.stationName) throw new Error("Play a radio station first.");
+      return addFavorite(now.genre, now.stationName);
+    },
+  },
+  {
+    name: "radio_favorites",
+    description: "List saved stations with their numbers.",
+    schema: noArgs,
+    handler: favoritesList,
+  },
+  {
+    name: "radio_play_favorite",
+    description: "Play a saved station by its number in radio_favorites.",
+    schema: favoriteNumber,
+    handler: async (a) => {
+      const station = await radio.playFavorite(a.number);
+      return `> ${now.genre} — ${station.name}`;
+    },
+  },
+  {
+    name: "radio_unfavorite",
+    description: "Remove the numbered station from radio_favorites.",
+    schema: favoriteNumber,
+    handler: (a) => `Removed ${favoriteAt(a.number, true).name} from favorites.`,
+  },
+  {
+    name: "radio_history",
+    description: "List the 20 most recent playback starts, newest first.",
+    schema: noArgs,
+    handler: historyList,
+  },
+  {
+    name: "radio_clear_history",
+    description: "Clear listening history, keeping favorites and podcast bookmarks.",
+    schema: noArgs,
+    handler: clearHistory,
+  },
+  {
+    name: "podcast_resume",
+    description: "Continue the last podcast episode from its saved position, even after a stop or restart.",
+    schema: noArgs,
+    handler: () => {
+      if (now.source === "podcast") return resumePlayback();
+      releaseForMediaResolution();
+      return podcast.resumeLast();
+    },
   },
   {
     name: "radio_play",
@@ -47,27 +101,13 @@ export const tools: Tool[] = [
     name: "radio_next",
     description: "Next station (radio), next track (Spotify/Apple Music), or next-older episode (podcast).",
     schema: noArgs,
-    handler: async () => {
-      if (now.source === "spotify") { await playbackEffect(() => spotify.skipNext()); return "Next track."; }
-      if (now.source === "applemusic") { await playbackEffect(() => applemusic.next()); return "Next track."; }
-      if (now.source === "podcast") return podcast.next();
-      if (now.source === "hoer") throw new Error("HÖR is a single live channel — nothing to skip to.");
-      const st = await radio.next();
-      return `Next: ${now.genre} — ${st.name}`;
-    },
+    handler: () => skip("next"),
   },
   {
     name: "radio_prev",
     description: "Previous station (radio), previous track (Spotify/Apple Music), or next-newer episode (podcast).",
     schema: noArgs,
-    handler: async () => {
-      if (now.source === "spotify") { await playbackEffect(() => spotify.skipPrev()); return "Previous track."; }
-      if (now.source === "applemusic") { await playbackEffect(() => applemusic.prev()); return "Previous track."; }
-      if (now.source === "podcast") return podcast.prev();
-      if (now.source === "hoer") throw new Error("HÖR is a single live channel — nothing to skip to.");
-      const st = await radio.prev();
-      return `Prev: ${now.genre} — ${st.name}`;
-    },
+    handler: () => skip("prev"),
   },
   {
     name: "radio_pause",
@@ -122,7 +162,7 @@ export const tools: Tool[] = [
   },
   {
     name: "radio_now_playing",
-    description: "Show what is currently playing, including the song on air for radio stations that publish it.",
+    description: "Show current playback, including radio track titles when available and podcast progress with mpv.",
     schema: noArgs,
     handler: async () => {
       // For the remote sources, ask the app for the real current track; fall
@@ -136,7 +176,8 @@ export const tools: Tool[] = [
       // Most stations name the song in the stream itself; mpv exposes it.
       // Not while paused: the last title read would be stale.
       const song = now.source === "radio" && now.state === "playing" ? await player.streamTitle(now.stationName) : null;
-      return describe(song);
+      const progress = now.source === "podcast" && now.state !== "stopped" ? await player.podcastProgress() : null;
+      return describe(song, progress);
     },
   },
   {
@@ -159,9 +200,9 @@ export const tools: Tool[] = [
         // station/episode rather than rejecting the change outright.
         if (!(await player.setVolume(now.volume)))
           return `vol ${now.volume} (applies from the next station/episode — ffplay can't change volume live; install mpv)`;
-      } else if (now.source === "spotify" && now.state === "playing") {
+      } else if (now.source === "spotify" && now.state !== "stopped") {
         await spotify.setVolume(now.volume);
-      } else if (now.source === "applemusic" && now.state === "playing") {
+      } else if (now.source === "applemusic" && now.state !== "stopped") {
         applemusic.setVolume(now.volume);
       }
       return `vol ${now.volume}`;
@@ -192,15 +233,8 @@ export const tools: Tool[] = [
       "Play anything on Spotify: a spotify: URI, an open.spotify.com URL, one of your playlists by name, " +
       "or free text (searches the catalog: track > album > playlist > show). Requires Premium + a Spotify client.",
     schema: { type: "object", properties: { target: { type: "string" } }, required: ["target"] },
-    handler: async (a) => {
-      // spotify.ts can't import applemusic (applemusic imports spotify), so the
-      // Music.app handoff lives here: capture the source before playContext
-      // rewrites it, silence Music only after Spotify committed.
-      const wasAppleMusic = now.source === "applemusic";
-      const out = await spotify.playContext(String(a.target));
-      if (wasAppleMusic) await playbackEffect(() => applemusic.pauseIfRunning());
-      return out;
-    },
+    // Pass the handoff to the locked playback step without an import cycle.
+    handler: (a) => spotify.playContext(String(a.target), applemusic.pauseIfRunning),
   },
   {
     name: "spotify_search",
@@ -220,7 +254,7 @@ export const tools: Tool[] = [
   },
   {
     name: "spotify_transfer",
-    description: "Move Spotify playback to another device, by name (substring) or device id.",
+    description: "Move Spotify playback by device id, full name, or unique partial name. Preserve pause.",
     schema: { type: "object", properties: { device: { type: "string" } }, required: ["device"] },
     handler: (a) => spotify.transfer(String(a.device)),
   },
@@ -258,17 +292,35 @@ export const tools: Tool[] = [
   },
 ];
 
+async function skip(direction: "next" | "prev"): Promise<string> {
+  if (now.source === "hoer") throw new Error("HÖR is a single live channel — nothing to skip to.");
+  if (now.source === "podcast") {
+    releaseForMediaResolution();
+    return podcast[direction]();
+  }
+  if (now.source === "spotify" || now.source === "applemusic") {
+    if (now.source === "spotify") await (direction === "next" ? spotify.skipNext() : spotify.skipPrev());
+    else applemusic[direction]();
+    return direction === "next" ? "Next track." : "Previous track.";
+  }
+  const st = await radio[direction]();
+  return `${direction === "next" ? "Next" : "Prev"}: ${now.genre} — ${st.name}`;
+}
+
 async function resumePlayback(): Promise<string> {
-  if (["radio", "podcast", "hoer"].includes(now.source ?? "") &&
-      await playbackEffect(() => player.setPaused(false))) {
+  if (["radio", "podcast", "hoer"].includes(now.source ?? "") && await player.setPaused(false)) {
     now.state = "playing";
     return "> Resumed at the current position.";
   }
-  if (now.source === "spotify") await playbackEffect(() => spotify.resume());
-  else if (now.source === "applemusic") await playbackEffect(() => applemusic.resume());
-  else if (now.source === "podcast") return podcast.resume();
-  else if (now.source === "hoer") return hoer.resume();
-  else if (now.source === "radio" && now.genre) await radio.playGenre(now.genre, now.stationIndex);
+  if (now.source === "spotify") await spotify.resume();
+  else if (now.source === "applemusic") applemusic.resume();
+  else if (now.source === "podcast" || now.source === "hoer") {
+    releaseForMediaResolution();
+    return now.source === "podcast" ? podcast.resume() : hoer.resume();
+  } else if (now.source === "radio" && now.genre) {
+    const station = await radio.playGenre(now.genre, now.stationIndex);
+    return `> Resumed: ${now.genre} — ${station.name}`;
+  }
   else throw new Error("Nothing to resume. Use radio_play, podcast_play, spotify_play_playlist, or music_play.");
   now.state = "playing";
   return "> Resumed.";
@@ -278,8 +330,9 @@ async function resumePlayback(): Promise<string> {
 // resolving media. Volume is deliberately not one: adjusting it while a station
 // loads must not cancel that station. Its effect is still serialized, so the
 // pending play picks the new level up when it starts.
-const mutations = new Set(["radio_play", "radio_next", "radio_prev", "radio_pause", "radio_resume", "radio_stop", "podcast_play", "hoer_play", "music_play", "spotify_play_playlist", "spotify_transfer"]);
-const directEffects = new Set(["radio_pause", "radio_stop", "radio_volume", "spotify_transfer"]);
+const mutations = new Set(["radio_play", "radio_play_favorite", "radio_next", "radio_prev", "radio_pause", "radio_resume", "radio_stop", "podcast_play", "podcast_resume", "hoer_play", "music_play", "spotify_play_playlist", "spotify_transfer"]);
+// Decide which source to control only after the previous effect has committed.
+const directEffects = new Set(["radio_play", "radio_next", "radio_prev", "radio_pause", "radio_resume", "radio_stop", "radio_volume", "radio_favorite", "podcast_resume"]);
 
 // Neither the MCP SDK nor the CLI enforces `required`. Reject blank text before
 // any network call or effect: an empty device name, for one, substring-matches

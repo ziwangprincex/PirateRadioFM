@@ -1,4 +1,6 @@
 import { request, checkCancelled, wait } from "../http.js";
+import { createHash } from "node:crypto";
+import { lastPodcast, recordPlay } from "../library.js";
 // Podcast source: iTunes Search API (no auth) → RSS feed → episode audio URL →
 // the existing local player pipeline. Fully cross-platform, zero login.
 // ponytail: no XML dependency — a podcast RSS <item> is regular enough that a
@@ -10,7 +12,7 @@ import * as player from "../player.js";
 import * as spotify from "./spotify.js";
 import * as applemusic from "./applemusic.js";
 
-export interface Episode { title: string; url: string; }
+export interface Episode { title: string; url: string; guid?: string; }
 
 const MAX_EPISODES = 50;
 
@@ -35,15 +37,30 @@ function textOf(block: string, tag: string): string | null {
   return raw ? decodeEntities(raw) : null;
 }
 
+// A publisher can attach artwork or show notes before the audio. Prefer an
+// explicit audio enclosure, keeping untyped streams and video podcasts usable.
+function enclosureUrl(item: string): string | null {
+  let fallback: string | null = null;
+  for (const [tag] of item.matchAll(/<enclosure\s[^>]*>/gi)) {
+    const raw = tag.match(/\surl\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    const url = decodeEntities(raw?.[1] ?? raw?.[2] ?? "").trim();
+    if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) continue;
+    const type = tag.match(/\stype\s*=\s*["']([^"']*)["']/i)?.[1].trim() ?? "";
+    if (/^audio\//i.test(type)) return url;
+    if (!/^(?:image\/|text\/|application\/pdf\b)/i.test(type)) fallback ??= url;
+  }
+  return fallback;
+}
+
 // Channel title + newest-first episode list. Exported for selfcheck.
 export function parseFeed(xml: string): { channel: string | null; episodes: Episode[] } {
   const episodes: Episode[] = [];
   const items = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const item of items) {
-    const enc = item.match(/<enclosure\b[^>]*\burl\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
-    const url = enc?.[1] ?? enc?.[2];
-    if (!url) continue; // item without audio (e.g. announcement post)
-    episodes.push({ title: textOf(item, "title") ?? "(untitled episode)", url: decodeEntities(url) });
+    const url = enclosureUrl(item);
+    if (!url) continue;
+    const guid = textOf(item, "guid");
+    episodes.push({ title: textOf(item, "title") ?? "(untitled episode)", url, ...(guid && { guid }) });
     if (episodes.length >= MAX_EPISODES) break;
   }
   // The channel <title> is the first one before any <item>.
@@ -128,31 +145,41 @@ async function resolveFeed(target: string): Promise<{ feedUrl: string; name: str
   return { feedUrl: hit.feedUrl, name: hit.collectionName ?? null };
 }
 
+// Keep the key independent of redirects and rotating CDN signatures. GUIDs
+// are only unique within their own feed. Without one use the enclosure URL.
+function episodeKey(feed: string, ep: Episode): string {
+  return createHash("sha256").update(JSON.stringify([feed, ep.guid ?? ep.url])).digest("hex");
+}
+
 // Play the episode `choose` picks from the feed's newest-first list.
 async function playEpisode(feedUrl: string, name: string | null, choose: (episodes: Episode[]) => number): Promise<string> {
   const { channel, episodes } = parseFeed(await fetchText(feedUrl, true));
   if (episodes.length === 0) throw new Error("The feed has no playable episodes (no audio enclosures).");
   const i = choose(episodes);
   const ep = episodes[i];
+  const displayName = name ?? channel ?? "Untitled podcast";
+  const episode = { feed: feedUrl, name: displayName, title: ep.title, guid: ep.guid ?? null, key: episodeKey(feedUrl, ep) };
   const direct = await resolveDirect(ep.url);
-  await playbackEffect(async () => {
+  const start = await playbackEffect(async () => {
     // Silence remote sources before starting the local stream (same rationale as
     // radio.playGenre); player.play() itself kills any previous local player.
     if (now.source === "spotify") {
       try { await spotify.pause(); } catch { /* best effort */ }
     }
     if (now.source === "applemusic") applemusic.pauseIfRunning();
-    await player.play(direct, now.volume);
+    return player.play(direct, now.volume, { episode });
   });
-  const displayName = name ?? channel ?? feedUrl;
   now.state = "playing";
   now.source = "podcast";
   now.podcastFeed = feedUrl;
   now.podcastName = displayName;
   now.episodeIndex = i;
+  now.episodeGuid = ep.guid ?? null;
   now.title = ep.title;
   const pos = `${i + 1}/${episodes.length}`;
-  return `> ${displayName} — ${ep.title} (episode ${pos}, newest first)`;
+  recordPlay(`Podcast · ${displayName} — ${ep.title}`);
+  return `> ${displayName} — ${ep.title} (episode ${pos}, newest first)` +
+    (start ? ` · resuming at ${player.elapsed(start)} if the stream supports seeking` : "");
 }
 
 export async function playQuery(target: string): Promise<string> {
@@ -166,11 +193,14 @@ function requireCurrent(): string {
   return now.podcastFeed;
 }
 
-// The feed is refetched on every step, and publishing an episode shifts every
-// index by one. Re-find the episode we were on by title — nearest its saved
-// index if titles repeat — so next/prev step from it instead of replaying it.
-// Exported for selfcheck.
-export function locateEpisode(episodes: Episode[], title: string | null, index: number): number {
+// A refreshed feed can shift indices and reuse or edit titles. Prefer the
+// publisher's GUID, falling back to the nearest title for older saved state
+// and feeds without stable identifiers.
+export function locateEpisode(episodes: Episode[], title: string | null, index: number, guid: string | null = null): number {
+  if (guid) {
+    const match = episodes.findIndex((ep) => ep.guid === guid);
+    if (match >= 0) return match;
+  }
   let found = -1;
   episodes.forEach((ep, i) => {
     if (title && ep.title === title && (found < 0 || Math.abs(i - index) < Math.abs(found - index))) found = i;
@@ -182,7 +212,7 @@ export function locateEpisode(episodes: Episode[], title: string | null, index: 
 // 0 = the current one again.
 async function step(offset: number): Promise<string> {
   return playEpisode(requireCurrent(), now.podcastName, (episodes) => {
-    const i = locateEpisode(episodes, now.title, now.episodeIndex) + offset;
+    const i = locateEpisode(episodes, now.title, now.episodeIndex, now.episodeGuid) + offset;
     // Stepping past either end must not silently replay the current episode.
     if (offset > 0 && i >= episodes.length) throw new Error(`Already at the oldest episode (${episodes.length} available).`);
     if (offset < 0 && i < 0) throw new Error("Already at the newest episode.");
@@ -195,3 +225,12 @@ export function prev(): Promise<string> { return step(-1); }
 
 // Explicit fallback when the old player has exited; live mpv resumes via IPC.
 export function resume(): Promise<string> { return step(0); }
+
+export function resumeLast(): Promise<string> {
+  const saved = lastPodcast();
+  return playEpisode(saved.feed, saved.name, (episodes) => {
+    const i = episodes.findIndex((ep) => episodeKey(saved.feed, ep) === saved.key);
+    if (i < 0) throw new Error("The saved episode is no longer in the loaded feed. Use /podcast to play the newest episode.");
+    return i;
+  });
+}

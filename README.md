@@ -129,20 +129,40 @@ when upgrading. Exit all old sessions before loading the new bundles.
 | `/play` | Play jazz radio, or resume if paused |
 | `/pause` | Pause |
 | `/resume` | Resume |
-| `/stop` | Stop. Unlike pause, this can't be resumed |
+| `/stop` | Stop and clear the active source. Podcast bookmarks are kept |
 | `/next` | Next station / channel / track |
 | `/prev` | Previous station / channel / track |
 | `/volume <0-100>` | Set volume |
-| `/now-playing` | Show what's playing — on most radio stations, including the song on air |
+| `/now-playing` | Show what's playing, including radio track titles when available and podcast progress with mpv |
 | `/doctor` | Diagnose playback problems (player, yt-dlp, Spotify, streams) |
 
 `/nts`, `/paradise`, and `/public` have several channels; `/next` cycles through them.
+
+When a station is unreachable or its player exits, PirateRadioFM tries the
+remaining stations in the same genre once each. `/prev` tries them in reverse.
+If all initial checks fail, the current player keeps running.
+
+### Favorites and history
+
+| Command | What it does |
+|---|---|
+| `/favorite` | Save the current station |
+| `/favorites` | List saved stations with their numbers |
+| `/play-favorite 1` | Play station 1 from the list |
+| `/unfavorite 1` | Remove station 1 from the list |
+| `/history` | Show the 20 most recent playback starts, newest first |
+| `/clear-history` | Clear the list and keep favorites and bookmarks |
+
+Favorites, history and the last 50 podcast bookmarks are stored locally in
+`library.json` beside the current session's `state.json`. Use the same
+`PIRATE_RADIO_SESSION` to keep your library across isolated sessions.
 
 ### Podcasts & streaming
 
 | Command | What it does |
 |---|---|
 | `/podcast <name-or-rss-url>` | Play a podcast's newest episode (searched on iTunes, no login); `/next`/`/prev` step through episodes |
+| `/podcast-resume` | Continue the last podcast, including after a stop or restart. Saving progress requires mpv and seeking depends on the stream |
 | `/music <name>` | Play a playlist/song/album from your Apple Music library (macOS only) |
 | `/spotify-play <anything>` | Play a track/album/playlist/show on your Spotify client (Premium + setup) |
 | `/spotify-search <query>` | Search the Spotify catalog |

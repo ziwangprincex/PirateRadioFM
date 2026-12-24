@@ -1,5 +1,5 @@
 ---
-description: Move Spotify playback to another device by name or id (usage — /spotify-device <name-or-id>)
+description: Move Spotify playback by device ID, full name, or unique partial name (usage — /spotify-device <name-or-id>)
 argument-hint: "<name-or-id>"
 allowed-tools: Bash(node:*)
 ---

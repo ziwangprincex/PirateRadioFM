@@ -29,6 +29,7 @@ export interface ProcEntry {
   sessionId?: string;
   ipc?: string;
   player?: "mpv" | "ffplay";
+  podcastRun?: string;   // identifies a single podcast playback for checkpoints
   host?: string;         // stream host, for diagnostics
   url?: string;          // stream URL (already visible in the player's argv)
   noStreamTitle?: true;  // the station's metadata never names the song

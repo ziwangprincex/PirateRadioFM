@@ -10,6 +10,7 @@ import { now, playbackEffect } from "../state.js";
 import * as player from "../player.js";
 import * as spotify from "./spotify.js";
 import * as applemusic from "./applemusic.js";
+import { recordPlay } from "../library.js";
 
 const HOME = "https://hoer.live/";
 // Same UA the site is served to browsers with; the default node UA gets the
@@ -104,6 +105,7 @@ export async function play(): Promise<string> {
   now.state = "playing";
   now.source = "hoer";
   now.title = title ?? "HÖR Berlin";
+  recordPlay(`HÖR · ${now.title}`);
   return `> HÖR Berlin — ${title ?? "current show"}`;
 }
 
